@@ -1,361 +1,499 @@
-import { readFileSync, readdirSync, writeFileSync, mkdirSync, existsSync } from 'fs';
-import { join } from 'path';
-import { deduceLine } from './line.mjs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { deduceLine, solveBig, verifyGrid } from './line.mjs';
 
 interface Puzzle {
   id: string;
   W: number;
   H: number;
-  rowClues: number[][];
-  colClues: number[][];
   area: number;
+  clues: number[][];
 }
+
+interface Budget {
+  calls: number;
+  work: number;
+}
+
+const SMALL_CALL_CAP = 1_100_000;
+const SMALL_WORK_CAP = 1_200_000_000;
+const BIG_CALL_CAP = 4_800_000;
+const BIG_WORK_CAP = 3_520_000_000;
+const BIG_PUZZLE_WORK_CAP = 970_000_000;
+
+// The big-tier caps are estimates for the 40–50 second target.
+// Practice score and wall time for these caps are unmeasured.
+const OK = 1;
+const CONTRA = 0;
+const ABORT = -1;
+const RESTART = -2;
+const SOLVED = 2;
+const TOTAL_NODE_CAP = 24_000;
+const RESTART_NODES = 4_000;
+const MAX_RESTARTS = 3;
 
 function parsePuzzle(dir: string, id: string): Puzzle {
-  const text = readFileSync(join(dir, 'puzzle.txt'), 'utf8');
-  const lines = text.split(/\r?\n/);
-  let li = 0;
-  while (li < lines.length && lines[li].trim() === '') li++;
-  const [W, H] = lines[li].trim().split(/\s+/).map(Number);
-  li++;
-  const rowClues: number[][] = [];
-  for (let r = 0; r < H; r++) {
-    while (li < lines.length && lines[li].trim() === '') li++;
-    const parts = lines[li].trim().split(/\s+/).filter((s) => s.length > 0);
-    li++;
-    const arr = parts.map(Number).filter((x) => x > 0);
-    rowClues.push(arr);
+  const lines = readFileSync(join(dir, id, 'puzzle.txt'), 'utf8')
+    .split(/\r?\n/)
+    .map(s => s.trim())
+    .filter(Boolean);
+  const [W, H] = lines[0].split(/\s+/).map(Number);
+  const clues: number[][] = [];
+  for (let line = 0; line < H + W; line++) {
+    clues.push(lines[line + 1].split(/\s+/).map(Number).filter(n => n > 0));
   }
-  const colClues: number[][] = [];
-  for (let c = 0; c < W; c++) {
-    while (li < lines.length && lines[li].trim() === '') li++;
-    const parts = lines[li].trim().split(/\s+/).filter((s) => s.length > 0);
-    li++;
-    const arr = parts.map(Number).filter((x) => x > 0);
-    colClues.push(arr);
-  }
-  return { id, W, H, rowClues, colClues, area: W * H };
+  return { id, W, H, area: W * H, clues };
 }
 
-type Grid = Int8Array[];
+function smallCaps(area: number): [number, number] {
+  if (area <= 625) return [45_000, 35_000_000];
+  if (area <= 900) return [75_000, 65_000_000];
+  if (area <= 1600) return [150_000, 140_000_000];
+  return [240_000, 270_000_000];
+}
 
-interface Counter {
-  calls: number;
+class SmallSolver {
+  p: Puzzle;
+  global: Budget;
   cap: number;
-  globalCalls: number;
-  globalCap: number;
-}
+  workCap: number;
+  calls = 0;
+  work = 0;
+  nodes = 0;
+  attemptNodes = 0;
+  variant = 0;
+  budgetStopped = false;
 
-class BudgetError extends Error {
-  constructor() {
-    super('budget');
-  }
-}
+  grid: Int8Array;
+  best: Int8Array;
+  bestCount = 0;
+  trail: number[] = [];
+  rowOf: Int16Array;
+  colOf: Int16Array;
+  lineCells: Int32Array[] = [];
+  unknown: Int16Array;
+  lineCost: Int32Array;
+  queue: Int16Array;
+  queued: Uint8Array;
+  qhead = 0;
+  qtail = 0;
+  qsize = 0;
+  rowBuf: Int8Array;
+  colBuf: Int8Array;
+  aIndices: Int32Array;
+  aValues: Int8Array;
+  aMap: Int8Array;
+  bIndices: Int32Array;
+  bValues: Int8Array;
 
-function cloneGrid(g: Grid): Grid {
-  const out: Grid = new Array(g.length);
-  for (let r = 0; r < g.length; r++) out[r] = g[r].slice();
-  return out;
-}
+  constructor(p: Puzzle, global: Budget, cap: number, workCap: number) {
+    this.p = p;
+    this.global = global;
+    this.cap = cap;
+    this.workCap = workCap;
+    const { W, H, area } = p;
+    const lines = H + W;
 
-function propagate(
-  grid: Grid,
-  W: number,
-  H: number,
-  rowClues: number[][],
-  colClues: number[][],
-  counter: Counter
-): boolean {
-  const rowQueue: number[] = [];
-  const colQueue: number[] = [];
-  const inRowQ = new Uint8Array(H);
-  const inColQ = new Uint8Array(W);
-  for (let r = 0; r < H; r++) { rowQueue.push(r); inRowQ[r] = 1; }
-  for (let c = 0; c < W; c++) { colQueue.push(c); inColQ[c] = 1; }
+    this.grid = new Int8Array(area).fill(-1);
+    this.best = this.grid.slice();
+    this.rowOf = new Int16Array(area);
+    this.colOf = new Int16Array(area);
+    this.unknown = new Int16Array(lines);
+    this.lineCost = new Int32Array(lines);
+    this.queue = new Int16Array(lines + 1);
+    this.queued = new Uint8Array(lines);
+    this.rowBuf = new Int8Array(W);
+    this.colBuf = new Int8Array(H);
+    this.aIndices = new Int32Array(area);
+    this.aValues = new Int8Array(area);
+    this.aMap = new Int8Array(area).fill(-1);
+    this.bIndices = new Int32Array(area);
+    this.bValues = new Int8Array(area);
 
-  const rowBuf = new Int8Array(W);
-  const colBuf = new Int8Array(H);
-
-  let rHead = 0;
-  let cHead = 0;
-
-  while (rHead < rowQueue.length || cHead < colQueue.length) {
-    if (rHead < rowQueue.length) {
-      const r = rowQueue[rHead++];
-      inRowQ[r] = 0;
-      const row = grid[r];
-      for (let c = 0; c < W; c++) rowBuf[c] = row[c];
-      counter.calls++;
-      counter.globalCalls++;
-      if (counter.calls > counter.cap || counter.globalCalls > counter.globalCap) throw new BudgetError();
-      const res = deduceLine(rowClues[r], rowBuf);
-      if (res.contra) return false;
+    for (let r = 0; r < H; r++) {
+      const cells = new Int32Array(W);
       for (let c = 0; c < W; c++) {
-        if (row[c] === -1 && res.out[c] !== -1) {
-          row[c] = res.out[c];
-          if (!inColQ[c]) { colQueue.push(c); inColQ[c] = 1; }
-        }
+        const index = r * W + c;
+        cells[c] = index;
+        this.rowOf[index] = r;
+        this.colOf[index] = H + c;
       }
-    } else {
-      const c = colQueue[cHead++];
-      inColQ[c] = 0;
-      for (let r = 0; r < H; r++) colBuf[r] = grid[r][c];
-      counter.calls++;
-      counter.globalCalls++;
-      if (counter.calls > counter.cap || counter.globalCalls > counter.globalCap) throw new BudgetError();
-      const res = deduceLine(colClues[c], colBuf);
-      if (res.contra) return false;
-      for (let r = 0; r < H; r++) {
-        if (grid[r][c] === -1 && res.out[r] !== -1) {
-          grid[r][c] = res.out[r];
-          if (!inRowQ[r]) { rowQueue.push(r); inRowQ[r] = 1; }
+      this.lineCells.push(cells);
+      this.unknown[r] = W;
+    }
+    for (let c = 0; c < W; c++) {
+      const cells = new Int32Array(H);
+      for (let r = 0; r < H; r++) cells[r] = r * W + c;
+      this.lineCells.push(cells);
+      this.unknown[H + c] = H;
+    }
+    for (let line = 0; line < lines; line++) {
+      this.lineCost[line] = this.lineCells[line].length * (p.clues[line].length + 2);
+    }
+  }
+
+  clearQueue(): void {
+    this.queued.fill(0);
+    this.qhead = 0;
+    this.qtail = 0;
+    this.qsize = 0;
+  }
+
+  enqueue(line: number): void {
+    if (this.queued[line]) return;
+    this.queued[line] = 1;
+    this.queue[this.qtail] = line;
+    if (++this.qtail === this.queue.length) this.qtail = 0;
+    this.qsize++;
+  }
+
+  dequeue(): number {
+    const line = this.queue[this.qhead];
+    if (++this.qhead === this.queue.length) this.qhead = 0;
+    this.qsize--;
+    this.queued[line] = 0;
+    return line;
+  }
+
+  setCell(index: number, value: number, source = -1): void {
+    if (this.grid[index] !== -1) return;
+    this.grid[index] = value;
+    this.trail.push(index);
+    const row = this.rowOf[index];
+    const col = this.colOf[index];
+    this.unknown[row]--;
+    this.unknown[col]--;
+    if (row !== source) this.enqueue(row);
+    if (col !== source) this.enqueue(col);
+  }
+
+  restore(mark: number): void {
+    this.clearQueue();
+    while (this.trail.length > mark) {
+      const index = this.trail.pop()!;
+      this.grid[index] = -1;
+      this.unknown[this.rowOf[index]]++;
+      this.unknown[this.colOf[index]]++;
+    }
+  }
+
+  exhausted(): boolean {
+    return this.budgetStopped ||
+      this.calls >= this.cap ||
+      this.work >= this.workCap ||
+      this.global.calls >= SMALL_CALL_CAP ||
+      this.global.work >= SMALL_WORK_CAP ||
+      this.nodes >= TOTAL_NODE_CAP;
+  }
+
+  charge(line: number): boolean {
+    const cost = this.lineCost[line];
+    if (this.calls + 1 > this.cap ||
+        this.global.calls + 1 > SMALL_CALL_CAP ||
+        this.work + cost > this.workCap ||
+        this.global.work + cost > SMALL_WORK_CAP) {
+      this.budgetStopped = true;
+      return false;
+    }
+    this.calls++;
+    this.global.calls++;
+    this.work += cost;
+    this.global.work += cost;
+    return true;
+  }
+
+  propagate(): number {
+    while (this.qsize !== 0) {
+      const line = this.dequeue();
+      if (!this.charge(line)) {
+        this.clearQueue();
+        return ABORT;
+      }
+      const cells = this.lineCells[line];
+      const known = line < this.p.H ? this.rowBuf : this.colBuf;
+      for (let i = 0; i < cells.length; i++) known[i] = this.grid[cells[i]];
+      const result = deduceLine(this.p.clues[line], known, false);
+      if (result.contra) {
+        this.clearQueue();
+        return CONTRA;
+      }
+      for (let i = 0; i < cells.length; i++) {
+        if (known[i] === -1 && result.out[i] !== -1) {
+          this.setCell(cells[i], result.out[i], line);
         }
       }
     }
+    if (this.trail.length > this.bestCount) {
+      this.bestCount = this.trail.length;
+      this.best.set(this.grid);
+    }
+    return OK;
   }
-  return true;
+
+  capture(mark: number, indices: Int32Array, values: Int8Array): number {
+    const count = this.trail.length - mark;
+    for (let i = 0; i < count; i++) {
+      const index = this.trail[mark + i];
+      indices[i] = index;
+      values[i] = this.grid[index];
+    }
+    return count;
+  }
+
+  clearAMap(count: number): void {
+    for (let i = 0; i < count; i++) this.aMap[this.aIndices[i]] = -1;
+  }
+
+  apply(indices: Int32Array, values: Int8Array, count: number): void {
+    for (let i = 0; i < count; i++) this.setCell(indices[i], values[i]);
+  }
+
+  probe(): number {
+    const initial = this.propagate();
+    if (initial !== OK) return initial;
+    if (this.trail.length === this.p.area) return SOLVED;
+
+    const { grid, trail, aIndices, aValues, aMap, bIndices, bValues } = this;
+    const area = this.p.area;
+    for (;;) {
+      let changed = false;
+      for (let index = 0; index < area; index++) {
+        if (grid[index] !== -1) continue;
+        if (this.exhausted()) return ABORT;
+        const mark = trail.length;
+
+        this.setCell(index, 1);
+        const a = this.propagate();
+        if (a === ABORT) {
+          this.restore(mark);
+          return ABORT;
+        }
+        if (a === OK && trail.length === area) return SOLVED;
+
+        let countA = 0;
+        if (a === OK) {
+          countA = this.capture(mark, aIndices, aValues);
+          for (let i = 0; i < countA; i++) aMap[aIndices[i]] = aValues[i];
+        }
+        this.restore(mark);
+        if (this.exhausted()) {
+          this.clearAMap(countA);
+          return ABORT;
+        }
+
+        this.setCell(index, 0);
+        const b = this.propagate();
+        if (b === ABORT) {
+          this.restore(mark);
+          this.clearAMap(countA);
+          return ABORT;
+        }
+        if (a === CONTRA && b === CONTRA) {
+          this.restore(mark);
+          return CONTRA;
+        }
+
+        let solvedB = false;
+        if (a === CONTRA) {
+          const countB = this.capture(mark, bIndices, bValues);
+          solvedB = trail.length === area;
+          this.restore(mark);
+          this.apply(bIndices, bValues, countB);
+        } else if (b === CONTRA) {
+          this.restore(mark);
+          this.clearAMap(countA);
+          this.apply(aIndices, aValues, countA);
+        } else {
+          let count = 0;
+          if (countA <= trail.length - mark) {
+            for (let i = 0; i < countA; i++) {
+              const cell = aIndices[i];
+              const value = aValues[i];
+              if (grid[cell] === value) {
+                bIndices[count] = cell;
+                bValues[count++] = value;
+              }
+            }
+          } else {
+            for (let i = mark; i < trail.length; i++) {
+              const cell = trail[i];
+              const value = grid[cell];
+              if (aMap[cell] === value) {
+                bIndices[count] = cell;
+                bValues[count++] = value;
+              }
+            }
+          }
+          this.restore(mark);
+          this.clearAMap(countA);
+          if (count === 0) continue;
+          this.apply(bIndices, bValues, count);
+        }
+
+        changed = true;
+        const parent = this.propagate();
+        if (parent === CONTRA) return CONTRA;
+        if (parent === ABORT) return solvedB && trail.length === area ? SOLVED : ABORT;
+        if (trail.length === area) return SOLVED;
+      }
+      if (!changed) return OK;
+      if (this.exhausted()) return ABORT;
+    }
+  }
+
+  branchCell(): number {
+    let bestLine = -1;
+    let bestUnknown = 32767;
+    const reverse = this.variant >= 2;
+    const lines = this.unknown.length;
+    for (let i = 0; i < lines; i++) {
+      const line = reverse ? lines - 1 - i : i;
+      const count = this.unknown[line];
+      if (count > 0 && count < bestUnknown) {
+        bestUnknown = count;
+        bestLine = line;
+      }
+    }
+    if (bestLine < 0) return -1;
+    const cells = this.lineCells[bestLine];
+    for (let i = 0; i < cells.length; i++) {
+      const index = cells[this.variant === 3 ? cells.length - 1 - i : i];
+      if (this.grid[index] === -1) return index;
+    }
+    return this.grid.indexOf(-1);
+  }
+
+  branches(index: number): number {
+    const mark = this.trail.length;
+    const first = this.variant === 1 || this.variant === 3 ? 0 : 1;
+    for (let branch = 0; branch < 2; branch++) {
+      this.setCell(index, first ^ branch);
+      const status = this.search();
+      if (status === SOLVED) return SOLVED;
+      this.restore(mark);
+      if (status !== CONTRA) return status;
+    }
+    return CONTRA;
+  }
+
+  search(): number {
+    if (this.exhausted()) return ABORT;
+    if (this.variant < MAX_RESTARTS && this.attemptNodes >= RESTART_NODES) return RESTART;
+    this.nodes++;
+    this.attemptNodes++;
+    const status = this.probe();
+    if (status !== OK) return status;
+    if (this.exhausted()) return ABORT;
+    const index = this.branchCell();
+    return index < 0 ? ABORT : this.branches(index);
+  }
+
+  solve(): boolean {
+    for (let line = 0; line < this.unknown.length; line++) this.enqueue(line);
+    if (this.propagate() !== OK) return false;
+    if (this.trail.length === this.p.area) return true;
+    if (this.exhausted()) return false;
+
+    this.nodes++;
+    this.attemptNodes++;
+    const status = this.probe();
+    if (status === SOLVED) return true;
+    if (status !== OK || this.exhausted()) return false;
+    const rootIndex = this.branchCell();
+    if (rootIndex < 0) return false;
+
+    for (this.variant = 0; this.variant <= MAX_RESTARTS; this.variant++) {
+      this.attemptNodes = 0;
+      if (this.exhausted()) break;
+      const index = this.variant === 0 ? rootIndex : this.branchCell();
+      if (index < 0) return false;
+      const branch = this.branches(index);
+      if (branch === SOLVED) return this.trail.length === this.p.area;
+      if (branch !== RESTART || this.exhausted()) break;
+    }
+    return false;
+  }
 }
 
-function isSolved(grid: Grid, W: number, H: number): boolean {
+function render(grid: Int8Array, W: number, H: number): string {
+  const rows: string[] = [];
   for (let r = 0; r < H; r++) {
-    const row = grid[r];
-    for (let c = 0; c < W; c++) if (row[c] === -1) return false;
+    let row = '';
+    for (let c = 0; c < W; c++) row += grid[r * W + c] === 1 ? '#' : '.';
+    rows.push(row);
   }
-  return true;
+  return rows.join('\n') + '\n';
 }
 
-// Find line with fewest unknowns in [1,14]. Returns null if none.
-function findBestLine(
-  grid: Grid,
-  W: number,
-  H: number
-): { isRow: boolean; index: number; unknown: number[] } | null {
-  let best: { isRow: boolean; index: number; unknown: number[] } | null = null;
-  for (let r = 0; r < H; r++) {
-    const row = grid[r];
-    const unk: number[] = [];
-    for (let c = 0; c < W; c++) if (row[c] === -1) unk.push(c);
-    const n = unk.length;
-    if (n < 1 || n > 14) continue;
-    if (best === null || n < best.unknown.length) {
-      best = { isRow: true, index: r, unknown: unk };
-      if (n === 1) return best;
-    }
-  }
-  for (let c = 0; c < W; c++) {
-    const unk: number[] = [];
-    for (let r = 0; r < H; r++) if (grid[r][c] === -1) unk.push(r);
-    const n = unk.length;
-    if (n < 1 || n > 14) continue;
-    if (best === null || n < best.unknown.length) {
-      best = { isRow: false, index: c, unknown: unk };
-      if (n === 1) return best;
-    }
-  }
-  return best;
-}
-
-// Returns true if progress was made (grid mutated), false if no progress.
-function probeRound(
-  grid: Grid,
-  W: number,
-  H: number,
-  rowClues: number[][],
-  colClues: number[][],
-  counter: Counter
-): boolean {
-  const line = findBestLine(grid, W, H);
-  if (line === null) return false;
-  const { isRow, index, unknown } = line;
-
-  for (const cell of unknown) {
-    // Try value 1
-    {
-      const g1 = cloneGrid(grid);
-      if (isRow) g1[index][cell] = 1;
-      else g1[cell][index] = 1;
-      let ok: boolean;
-      try {
-        ok = propagate(g1, W, H, rowClues, colClues, counter);
-      } catch (e) {
-        if (e instanceof BudgetError) throw e;
-        throw e;
-      }
-      if (!ok) {
-        // cell must be 0
-        if (isRow) grid[index][cell] = 0;
-        else grid[cell][index] = 0;
-        if (!propagate(grid, W, H, rowClues, colClues, counter)) {
-          // shouldn't happen; treat as progress anyway
-        }
-        return true;
-      }
-    }
-    // Try value 0
-    {
-      const g0 = cloneGrid(grid);
-      if (isRow) g0[index][cell] = 0;
-      else g0[cell][index] = 0;
-      const ok = propagate(g0, W, H, rowClues, colClues, counter);
-      if (!ok) {
-        // cell must be 1
-        if (isRow) grid[index][cell] = 1;
-        else grid[cell][index] = 1;
-        if (!propagate(grid, W, H, rowClues, colClues, counter)) {
-          // shouldn't happen
-        }
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-function search(
-  grid: Grid,
-  depth: number,
-  W: number,
-  H: number,
-  rowClues: number[][],
-  colClues: number[][],
-  counter: Counter
-): Grid | null {
-  if (!propagate(grid, W, H, rowClues, colClues, counter)) return null;
-  if (isSolved(grid, W, H)) return grid;
-
-  // Probe loop
-  for (;;) {
-    const progress = probeRound(grid, W, H, rowClues, colClues, counter);
-    if (!progress) break;
-    if (isSolved(grid, W, H)) return grid;
-    // After progress, need to re-propagate to check contradiction
-    if (!propagate(grid, W, H, rowClues, colClues, counter)) return null;
-    if (isSolved(grid, W, H)) return grid;
-  }
-
-  // Branch on first unknown cell of most-constrained line
-  const line = findBestLine(grid, W, H);
-  if (line === null) {
-    // No line with 1..14 unknowns; find any unknown cell
-    let found = false;
-    let br = -1, bc = -1;
-    for (let r = 0; r < H && !found; r++) {
-      for (let c = 0; c < W; c++) {
-        if (grid[r][c] === -1) { br = r; bc = c; found = true; break; }
-      }
-    }
-    if (!found) return grid;
-    const g1 = cloneGrid(grid);
-    g1[br][bc] = 1;
-    const res1 = search(g1, depth + 1, W, H, rowClues, colClues, counter);
-    if (res1 !== null) return res1;
-    const g0 = cloneGrid(grid);
-    g0[br][bc] = 0;
-    return search(g0, depth + 1, W, H, rowClues, colClues, counter);
-  }
-
-  const { isRow, index, unknown } = line;
-  const cell = unknown[0];
-
-  const g1 = cloneGrid(grid);
-  if (isRow) g1[index][cell] = 1;
-  else g1[cell][index] = 1;
-  const res1 = search(g1, depth + 1, W, H, rowClues, colClues, counter);
-  if (res1 !== null) return res1;
-
-  const g0 = cloneGrid(grid);
-  if (isRow) g0[index][cell] = 0;
-  else g0[cell][index] = 0;
-  return search(g0, depth + 1, W, H, rowClues, colClues, counter);
-}
-
-function render(grid: Grid, W: number, H: number): string {
-  const lines: string[] = [];
-  for (let r = 0; r < H; r++) {
-    let s = '';
-    for (let c = 0; c < W; c++) s += grid[r][c] === 1 ? '#' : '.';
-    lines.push(s);
-  }
-  return lines.join('\n') + '\n';
-}
-
-function capForArea(area: number): number {
-  if (area <= 800) return 60000;
-  if (area <= 2000) return 220000;
-  return 320000;
-}
-
-const GLOBAL_CAP = 800000;
-
-function main() {
-  const inputDir = process.env.MAKEFUN_INPUT_DIR || '/input';
-  const outputDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
-  const entries = readdirSync(inputDir, { withFileTypes: true })
-    .filter((e) => e.isDirectory())
-    .map((e) => e.name)
-    .sort();
-
+function main(): void {
+  const input = process.env.MAKEFUN_INPUT_DIR || '/input';
+  const output = process.env.MAKEFUN_OUTPUT_DIR || '/output';
+  const debug = process.env.NONO_DEBUG !== undefined;
   const puzzles: Puzzle[] = [];
-  for (const id of entries) {
-    try {
-      puzzles.push(parsePuzzle(join(inputDir, id), id));
-    } catch (e) {
-      // skip unparseable
-    }
+  for (let i = 1; i <= 10; i++) {
+    puzzles.push(parsePuzzle(input, `i${String(i).padStart(3, '0')}`));
   }
-  puzzles.sort((a, b) => a.area - b.area);
-
-  let globalCalls = 0;
+  puzzles.sort((a, b) => a.area - b.area || (a.id < b.id ? -1 : Number(a.id > b.id)));
 
   for (const p of puzzles) {
-    const { W, H, rowClues, colClues } = p;
-    const grid: Grid = [];
-    for (let r = 0; r < H; r++) grid.push(new Int8Array(W).fill(-1));
+    const dir = join(output, p.id);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'solution.txt'), ('.'.repeat(p.W) + '\n').repeat(p.H));
+  }
 
-    const counter: Counter = {
-      calls: 0,
-      cap: capForArea(p.area),
-      globalCalls,
-      globalCap: GLOBAL_CAP,
-    };
+  const small: Budget = { calls: 0, work: 0 };
+  const bigBudget: Budget = { calls: 0, work: 0 };
 
-    let result: Grid | null = null;
-    let bestPartial: Grid = grid;
+  for (let i = 0; i < puzzles.length; i++) {
+    const p = puzzles[i];
+    const remaining = puzzles.length - i;
+    let grid: Int8Array;
+    let calls: number;
+    let nodes: number;
+    let decided: number;
+    let big = '-';
+    let sweeps = 0;
+    let fixedByBP = 0;
+    let fixedByProp = 0;
+    let backtracks = 0;
 
-    try {
-      // Root propagation
-      if (propagate(grid, W, H, rowClues, colClues, counter)) {
-        if (isSolved(grid, W, H)) {
-          result = grid;
-        } else {
-          bestPartial = cloneGrid(grid);
-          result = search(grid, 0, W, H, rowClues, colClues, counter);
-          if (result === null) result = bestPartial;
-        }
-      } else {
-        result = null;
-      }
-    } catch (e) {
-      if (e instanceof BudgetError) {
-        result = bestPartial;
-      } else {
-        throw e;
-      }
-    }
-
-    globalCalls = counter.globalCalls;
-
-    const outDir = join(outputDir, p.id);
-    if (!existsSync(outDir)) mkdirSync(outDir, { recursive: true });
-    let text: string;
-    if (result === null) {
-      const g: Grid = [];
-      for (let r = 0; r < H; r++) g.push(new Int8Array(W).fill(0));
-      text = render(g, W, H);
+    if (p.area <= 2500) {
+      const [areaCalls, areaWork] = smallCaps(p.area);
+      const callsLeft = Math.max(0, SMALL_CALL_CAP - small.calls);
+      const workLeft = Math.max(0, SMALL_WORK_CAP - small.work);
+      const solver = new SmallSolver(
+        p, small,
+        Math.min(areaCalls, callsLeft, Math.floor(callsLeft * 1.5 / remaining)),
+        Math.min(areaWork, workLeft, Math.floor(workLeft * 1.5 / remaining))
+      );
+      const solved = solver.solve();
+      grid = solved && verifyGrid(p, solver.grid) ? solver.grid : solver.best;
+      calls = solver.calls;
+      nodes = solver.nodes;
+      decided = solver.bestCount;
     } else {
-      text = render(result, W, H);
+      const callsLeft = BIG_CALL_CAP - bigBudget.calls;
+      const workLeft = BIG_WORK_CAP - bigBudget.work;
+      const result = solveBig(
+        p,
+        Math.min(callsLeft, Math.floor(callsLeft * 1.08 / remaining), 1_250_000),
+        Math.min(workLeft, Math.floor(workLeft * 1.08 / remaining), BIG_PUZZLE_WORK_CAP)
+      );
+      ({ grid, calls, nodes, decided, sweeps, fixedByBP, fixedByProp, backtracks, debug: big } = result);
+      bigBudget.calls += calls;
+      bigBudget.work += result.work;
     }
-    writeFileSync(join(outDir, 'solution.txt'), text);
+
+    const solved = verifyGrid(p, grid);
+    if (solved) decided = p.area;
+    writeFileSync(join(output, p.id, 'solution.txt'), render(grid, p.W, p.H));
+    if (debug) {
+      console.error(
+        `${p.id} calls=${calls} nodes=${nodes} solved=${solved} decided=${decided}/${p.area}` +
+        ` sweeps=${sweeps} fixedByBP=${fixedByBP} fixedByProp=${fixedByProp}` +
+        ` backtracks=${backtracks} big=${big}`
+      );
+    }
   }
 }
 
