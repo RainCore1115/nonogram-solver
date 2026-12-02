@@ -1,139 +1,348 @@
-// Exact polynomial DP line deduction for nonograms.
-// deduceLine(blocks, known) -> { contra, out }
-//   blocks: array of positive ints (may be empty)
-//   known:  Int8Array length n, -1 unknown, 0 empty, 1 filled
-// Returns a NEW Int8Array with forced cells applied, or contra=true.
+// Exact nonogram line DP with reusable scratch storage.
+//
+// F[j,i] counts suffix placements, saturated at the requested cap.
+// Deduction uses cap=1 and traverses edges on feasible DP paths.
+// A difference array marks cells covered by feasible block placements.
+//
+// All scratch storage is shared between sequential line operations.
+// The solver consumes each deduction before invoking another operation.
 
-export function deduceLine(blocks, known) {
+const MAX_N = 70;
+const STRIDE = MAX_N + 1;
+const TABLE_SIZE = STRIDE * STRIDE;
+
+const F = new Uint8Array(TABLE_SIZE);
+const reachable = new Uint8Array(TABLE_SIZE);
+const emptyPref = new Int16Array(STRIDE);
+const filledPref = new Int16Array(STRIDE);
+const coverage = new Int16Array(MAX_N + 2);
+const canEmpty = new Uint8Array(MAX_N);
+const need = new Int16Array(STRIDE);
+const scratchOut = new Int8Array(MAX_N);
+
+const outputViews = Array.from(
+  { length: STRIDE },
+  (_, n) => scratchOut.subarray(0, n)
+);
+
+const sharedResult = {
+  contra: false,
+  out: outputViews[0]
+};
+
+function prepare(blocks, known, cap) {
   const n = known.length;
   const k = blocks.length;
 
-  // Prefix sums for O(1) emptyFree / filledFree.
-  // emptyPref[i] = number of known-empty cells in [0, i)
-  // filledPref[i] = number of known-filled cells in [0, i)
-  const emptyPref = new Int32Array(n + 1);
-  const filledPref = new Int32Array(n + 1);
+  emptyPref[0] = 0;
+  filledPref[0] = 0;
+
   for (let i = 0; i < n; i++) {
     emptyPref[i + 1] = emptyPref[i] + (known[i] === 0 ? 1 : 0);
     filledPref[i + 1] = filledPref[i] + (known[i] === 1 ? 1 : 0);
   }
-  const emptyFree = (l, r) => emptyPref[r] - emptyPref[l] === 0;
-  const filledFree = (l, r) => filledPref[r] - filledPref[l] === 0;
 
-  const canPlaceRaw = (j, s) => {
-    const L = blocks[j];
-    return s + L <= n && emptyFree(s, s + L);
-  };
+  need[k] = 0;
 
-  // F[j][i]: blocks j..k-1 can be placed within cells i..n-1
-  // Flat array of size (k+1)*(n+1)
-  const F = new Uint8Array((k + 1) * (n + 1));
-  const Fidx = (j, i) => j * (n + 1) + i;
+  for (let j = k - 1; j >= 0; j--) {
+    need[j] = blocks[j] + need[j + 1] + (j + 1 < k ? 1 : 0);
+  }
 
-  // Base case: j === k, must have no known-filled cells in tail.
+  if (need[0] > n) return 0;
+
+  // No blocks remain: the suffix must contain no known filled cells.
+  const base = k * STRIDE;
+  const totalFilled = filledPref[n];
+
   for (let i = 0; i <= n; i++) {
-    F[Fidx(k, i)] = filledFree(i, n) ? 1 : 0;
+    F[base + i] = filledPref[i] === totalFilled ? 1 : 0;
   }
 
-  // Fill order: i from n-1 down to 0; for each i, j from k-1 down to 0.
-  // F[j][i] depends on F[j][i+1] (same j, i+1 > i) and F[j+1][e+1] (e+1 > i).
-  // Since all j at i+1 are already final, and F[j+1][e+1] with e+1 > i is final,
-  // iterating i descending and j descending is correct.
-  for (let i = n - 1; i >= 0; i--) {
-    for (let j = k - 1; j >= 0; j--) {
-      let val = 0;
-      // skip cell i
-      if (known[i] !== 1 && F[Fidx(j, i + 1)]) val = 1;
-      // place block j at i
-      if (!val && canPlaceRaw(j, i)) {
-        const e = i + blocks[j];
-        let afterOk;
-        if (e === n) afterOk = (j === k - 1);
-        else afterOk = known[e] !== 1 && F[Fidx(j + 1, e + 1)] === 1;
-        if (afterOk) val = 1;
-      }
-      F[Fidx(j, i)] = val;
-    }
-  }
+  // Each row depends only on the next row and its own next position.
+  // The minimum remaining clue length bounds useful starting positions.
+  for (let j = k - 1; j >= 0; j--) {
+    const row = j * STRIDE;
+    const next = row + STRIDE;
+    const len = blocks[j];
+    const last = j + 1 === k;
+    const maxStart = n - need[j];
 
-  if (!F[Fidx(0, 0)]) {
-    return { contra: true, out: new Int8Array(known) };
-  }
+    F.fill(0, row + maxStart + 1, row + n + 1);
 
-  // B[j][i]: blocks 0..j-1 can be placed within cells 0..i-1
-  const B = new Uint8Array((k + 1) * (n + 1));
-  const Bidx = (j, i) => j * (n + 1) + i;
+    for (let i = maxStart; i >= 0; i--) {
+      let count = known[i] !== 1 ? F[row + i + 1] : 0;
 
-  const placeEnd = (jj, i) => {
-    const L = blocks[jj];
-    const s = i - L;
-    if (s < 0) return false;
-    if (!emptyFree(s, i)) return false;
-    if (s === 0) return jj === 0;
-    return known[s - 1] !== 1 && B[Bidx(jj, s - 1)] === 1;
-  };
+      if (count < cap) {
+        const e = i + len;
 
-  // Fill order: i from 0..n; for each i, j from 0..k.
-  for (let i = 0; i <= n; i++) {
-    for (let j = 0; j <= k; j++) {
-      if (j === 0) {
-        B[Bidx(0, i)] = filledFree(0, i) ? 1 : 0;
-        continue;
-      }
-      if (i === 0) {
-        B[Bidx(j, 0)] = 0;
-        continue;
-      }
-      let val = 0;
-      if (known[i - 1] !== 1 && B[Bidx(j, i - 1)]) val = 1;
-      if (!val && placeEnd(j - 1, i)) val = 1;
-      B[Bidx(j, i)] = val;
-    }
-  }
-
-  const pre = (j, s) => {
-    if (s === 0) return j === 0;
-    return known[s - 1] !== 1 && B[Bidx(j, s - 1)] === 1;
-  };
-
-  const possiblyFilled = (c) => {
-    for (let j = 0; j < k; j++) {
-      const L = blocks[j];
-      const lo = Math.max(0, c - L + 1);
-      const hi = c;
-      for (let s = lo; s <= hi; s++) {
-        if (!canPlaceRaw(j, s)) continue;
-        if (!pre(j, s)) continue;
-        const e = s + L;
-        if (e === n) {
-          if (j === k - 1) return true;
-          continue;
+        if (emptyPref[e] === emptyPref[i]) {
+          if (last) {
+            // The final block needs only an empty tail.
+            count += F[next + e];
+          } else if (known[e] !== 1) {
+            // A nonfinal block consumes its mandatory separator.
+            count += F[next + e + 1];
+          }
         }
-        if (known[e] !== 1 && F[Fidx(j + 1, e + 1)]) return true;
       }
-    }
-    return false;
-  };
 
-  const possiblyEmpty = (c) => {
-    if (known[c] === 1) return false;
-    for (let j = 0; j <= k; j++) {
-      if (B[Bidx(j, c)] && F[Fidx(j, c + 1)]) return true;
-    }
-    return false;
-  };
-
-  const out = new Int8Array(known);
-  for (let c = 0; c < n; c++) {
-    if (known[c] !== -1) continue;
-    const pf = possiblyFilled(c);
-    if (!pf) {
-      out[c] = 0;
-    } else {
-      const pe = possiblyEmpty(c);
-      if (!pe) out[c] = 1;
+      F[row + i] = count >= cap ? cap : count;
     }
   }
 
-  return { contra: false, out };
+  return F[0];
+}
+
+function result(known, contra, copy) {
+  const out = outputViews[known.length];
+
+  if (copy) {
+    return { contra, out: out.slice() };
+  }
+
+  sharedResult.contra = contra;
+  sharedResult.out = out;
+
+  return sharedResult;
+}
+
+// Default API returns an independent output, matching the baseline.
+// Hot-path callers can pass copy=false and consume the shared output
+// before invoking any other line operation.
+export function deduceLine(blocks, known, copy = true) {
+  const n = known.length;
+  const k = blocks.length;
+
+  scratchOut.set(known, 0);
+
+  let unknownCount = 0;
+
+  for (let i = 0; i < n; i++) {
+    if (known[i] === -1) unknownCount++;
+  }
+
+  // Completed lines need only a linear clue validation.
+  if (unknownCount === 0) {
+    let j = 0;
+    let run = 0;
+
+    for (let i = 0; i <= n; i++) {
+      if (i < n && known[i] === 1) {
+        run++;
+      } else if (run !== 0) {
+        if (j >= k || run !== blocks[j]) {
+          return result(known, true, copy);
+        }
+
+        j++;
+        run = 0;
+      }
+    }
+
+    return result(known, j !== k, copy);
+  }
+
+  if (k === 0) {
+    for (let i = 0; i < n; i++) {
+      if (known[i] === 1) {
+        return result(known, true, copy);
+      }
+
+      scratchOut[i] = 0;
+    }
+
+    return result(known, false, copy);
+  }
+
+  // Filled-cell count bounds provide cheap contradiction detection.
+  // When either bound is tight, the remaining cells have fixed values.
+  let required = 0;
+
+  for (let j = 0; j < k; j++) {
+    required += blocks[j];
+  }
+
+  let filled = 0;
+
+  for (let i = 0; i < n; i++) {
+    if (known[i] === 1) filled++;
+  }
+
+  if (filled > required || filled + unknownCount < required) {
+    return result(known, true, copy);
+  }
+
+  if (filled === required || filled + unknownCount === required) {
+    const force = filled === required ? 0 : 1;
+
+    let j = 0;
+    let run = 0;
+
+    for (let i = 0; i <= n; i++) {
+      let value = 0;
+
+      if (i < n) {
+        value = known[i] === -1 ? force : known[i];
+        scratchOut[i] = value;
+      }
+
+      if (value === 1) {
+        run++;
+      } else if (run !== 0) {
+        if (j >= k || run !== blocks[j]) {
+          return result(known, true, copy);
+        }
+
+        j++;
+        run = 0;
+      }
+    }
+
+    return result(known, j !== k, copy);
+  }
+
+  if (prepare(blocks, known, 1) === 0) {
+    return result(known, true, copy);
+  }
+
+  // F identifies states that can reach a valid completion.
+  // Traverse forward only through those states. Every traversed edge
+  // therefore belongs to at least one complete valid placement.
+  reachable.fill(0, 0, (k + 1) * STRIDE);
+  coverage.fill(0, 0, n + 1);
+  canEmpty.fill(0, 0, n);
+
+  reachable[0] = 1;
+
+  for (let j = 0; j < k; j++) {
+    const row = j * STRIDE;
+    const next = row + STRIDE;
+    const len = blocks[j];
+    const last = j + 1 === k;
+    const maxStart = n - need[j];
+
+    for (let i = 0; i <= maxStart; i++) {
+      if (!reachable[row + i]) continue;
+
+      if (known[i] !== 1 && F[row + i + 1]) {
+        canEmpty[i] = 1;
+        reachable[row + i + 1] = 1;
+      }
+
+      const e = i + len;
+
+      if (emptyPref[e] !== emptyPref[i]) continue;
+
+      if (last) {
+        if (!F[next + e]) continue;
+
+        reachable[next + e] = 1;
+      } else {
+        if (known[e] === 1 || !F[next + e + 1]) continue;
+
+        canEmpty[e] = 1;
+        reachable[next + e + 1] = 1;
+      }
+
+      coverage[i]++;
+      coverage[e]--;
+    }
+  }
+
+  // Every cell following a reachable final-block endpoint may be empty.
+  // The earliest such endpoint covers the union of all legal tails.
+  const base = k * STRIDE;
+
+  for (let i = 0; i <= n; i++) {
+    if (reachable[base + i]) {
+      canEmpty.fill(1, i, n);
+      break;
+    }
+  }
+
+  let active = 0;
+
+  for (let i = 0; i < n; i++) {
+    active += coverage[i];
+
+    if (known[i] !== -1) continue;
+
+    if (active === 0) {
+      scratchOut[i] = 0;
+    } else if (!canEmpty[i]) {
+      scratchOut[i] = 1;
+    }
+  }
+
+  return result(known, false, copy);
+}
+
+// Saturated exact count. Retained for compatibility with vD's line API.
+export function countPlacements(blocks, known, cap = 33) {
+  if (known.length === 0) {
+    return blocks.length === 0 ? 1 : 0;
+  }
+
+  cap = Math.max(1, Math.min(255, Math.floor(cap)));
+
+  return prepare(blocks, known, cap);
+}
+
+// Enumerate only feasible placements, using the suffix DP to prune
+// impossible prefixes. Each returned pattern owns its storage.
+// Enumeration order prefers filled cells at the earliest possible index.
+export function enumeratePlacements(blocks, known, limit = 32) {
+  const n = known.length;
+  const k = blocks.length;
+  const placements = [];
+
+  if (limit <= 0 || prepare(blocks, known, 1) === 0) {
+    return placements;
+  }
+
+  const pattern = new Int8Array(n);
+
+  function visit(j, i) {
+    if (placements.length >= limit) return;
+
+    if (j === k) {
+      placements.push(pattern.slice());
+      return;
+    }
+
+    const row = j * STRIDE;
+    const next = row + STRIDE;
+    const len = blocks[j];
+    const last = j + 1 === k;
+
+    if (i > n - need[j] || !F[row + i]) return;
+
+    const e = i + len;
+
+    if (emptyPref[e] === emptyPref[i]) {
+      const after = last ? e : e + 1;
+
+      const legal = last
+        ? F[next + after] !== 0
+        : known[e] !== 1 && F[next + after] !== 0;
+
+      if (legal) {
+        pattern.fill(1, i, e);
+
+        visit(j + 1, after);
+
+        pattern.fill(0, i, e);
+      }
+    }
+
+    if (placements.length >= limit) return;
+
+    if (known[i] !== 1 && F[row + i + 1]) {
+      visit(j, i + 1);
+    }
+  }
+
+  visit(0, 0);
+
+  return placements;
 }
